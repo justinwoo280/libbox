@@ -5,7 +5,7 @@ musl does not pass (argc, argv, envp) to .init_array constructors, so a
 substitutes an empty argument vector when argv is NULL or argc is implausible.
 
 Apply to a go1.25.x GOROOT, then rebuild:
-  patch -p1 -d "$GOROOT" < release/go_musl_cshared.patch
+  patch -p1 -d "$GOROOT" < patches/go_musl_cshared.patch
 
 Harmless on glibc (guard only triggers on NULL/implausible argv).
 Known limitation: dlopen() of Go c-shared on musl is still unsupported
@@ -13,11 +13,10 @@ Known limitation: dlopen() of Go c-shared on musl is still unsupported
 
 --- a/src/runtime/rt0_linux_arm64.s
 +++ b/src/runtime/rt0_linux_arm64.s
-@@ -19,6 +19,19 @@
- 
+@@ -20,6 +20,18 @@
  	// Initialize g as null in case of using g later e.g. sigaction in cgo_sigaction.go
  	MOVD	ZR, g
-+
+ 
 +	// musl does not pass (argc, argv, envp) to .init_array constructors,
 +	// leaving garbage in the argument registers. Substitute an empty
 +	// argument vector when argv is NULL or argc is implausible, so the
@@ -33,7 +32,7 @@ Known limitation: dlopen() of Go c-shared on musl is still unsupported
  	MOVD	R0, _rt0_arm64_linux_lib_argc<>(SB)
  	MOVD	R1, _rt0_arm64_linux_lib_argv<>(SB)
  
-@@ -61,6 +74,16 @@
+@@ -62,6 +74,16 @@
  DATA _rt0_arm64_linux_lib_argv<>(SB)/8, $0
  GLOBL _rt0_arm64_linux_lib_argv<>(SB),NOPTR, $8
  
@@ -52,11 +51,10 @@ Known limitation: dlopen() of Go c-shared on musl is still unsupported
  	MOVD	$runtime·rt0_go(SB), R2
 --- a/src/runtime/asm_amd64.s
 +++ b/src/runtime/asm_amd64.s
-@@ -32,6 +32,20 @@
- TEXT _rt0_amd64_lib(SB),NOSPLIT|NOFRAME,$0
+@@ -33,6 +33,19 @@
  	// Transition from C ABI to Go ABI.
  	PUSH_REGS_HOST_TO_ABI0()
-+
+ 
 +	// musl does not pass (argc, argv, envp) to .init_array constructors,
 +	// leaving garbage in the argument registers. Substitute an empty
 +	// argument vector when argv is NULL or argc is implausible, so the
@@ -73,7 +71,7 @@ Known limitation: dlopen() of Go c-shared on musl is still unsupported
  	MOVQ	DI, _rt0_amd64_lib_argc<>(SB)
  	MOVQ	SI, _rt0_amd64_lib_argv<>(SB)
  
-@@ -77,6 +91,16 @@
+@@ -78,6 +91,16 @@
  DATA _rt0_amd64_lib_argv<>(SB)/8, $0
  GLOBL _rt0_amd64_lib_argv<>(SB),NOPTR, $8
  

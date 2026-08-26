@@ -11,7 +11,7 @@ patch_file="$ROOT/patches/go_musl_cshared.patch"
 command -v go >/dev/null 2>&1 || die "go is required"
 command -v patch >/dev/null 2>&1 || die "patch is required"
 
-goroot="$(go env GOROOT)"
+goroot="${GOROOT_OVERRIDE:-$(go env GOROOT)}"
 [[ -d "$goroot/src/runtime" ]] || die "invalid GOROOT: $goroot"
 
 if patch --batch --forward -p1 -d "$goroot" --dry-run --silent < "$patch_file" >/dev/null 2>&1; then
