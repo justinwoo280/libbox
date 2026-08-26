@@ -78,6 +78,8 @@ The local FFI implementation and test fixtures are exported into the ordered
 checkout.
 The Go runtime musl patch is separate from this series and is never included in
 the patched sing-box release branch.
+Upstream GitHub workflow definitions are omitted from release branches; only
+the patched sing-box source, build files, and tests are published.
 
 ## Patch policy
 

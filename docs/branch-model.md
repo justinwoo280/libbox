@@ -33,6 +33,10 @@ The branch does not contain the libbox automation files and does not contain
 `go_musl_cshared.patch`. That patch is applied only to the build runner's
 GOROOT.
 
+Upstream `.github/workflows` files are also removed. They are executable
+repository automation rather than sing-box runtime source, and the release
+token deliberately has no permission to import workflow definitions.
+
 ## Current remote policy
 
 The automation and release destination is `justinwoo280/libbox`. Current policy:

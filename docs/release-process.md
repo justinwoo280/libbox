@@ -45,6 +45,9 @@ lifecycle, and FFI test changes from `patches/series`.
 
 The Go runtime patch is deliberately excluded from this branch. It remains in
 the automation repository and is only applied to the build runner's GOROOT.
+The workflow also removes the upstream `.github/workflows` directory: those
+files are not runtime source and must not be imported as executable automation
+into the libbox repository.
 
 The release job then downloads exactly two architecture packages, verifies
 their individual checksums, creates a top-level `SHA256SUMS`, emits GitHub build

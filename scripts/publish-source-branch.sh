@@ -48,6 +48,11 @@ head_commit="$(git -C "$SOURCE_DIR" rev-parse HEAD)"
 [[ "$head_commit" == "$source_commit" ]] ||
 	die "prepared source HEAD does not match tag $SOURCE_TAG"
 
+# Upstream workflow definitions are repository automation, not runtime source.
+# GITHUB_TOKEN cannot publish new workflow files and release branches should not
+# import executable CI definitions from another repository.
+git -C "$SOURCE_DIR" rm -r --quiet --ignore-unmatch -- .github/workflows
+
 git -C "$SOURCE_DIR" diff --quiet || die "prepared source has unexpected unstaged changes"
 git -C "$SOURCE_DIR" diff --cached --quiet && die "prepared source has no staged patch changes"
 git -C "$SOURCE_DIR" diff --cached --check
@@ -55,6 +60,9 @@ git -C "$SOURCE_DIR" diff --cached --check
 if git -C "$SOURCE_DIR" diff --cached --name-only |
 	grep -Eq '(^|/)go_musl_cshared\.patch$|^src/runtime/'; then
 	die "Go runtime patch content must not be published in the sing-box source branch"
+fi
+if git -C "$SOURCE_DIR" ls-files '.github/workflows/*' | grep -q .; then
+	die "upstream GitHub workflows must not be published in the source branch"
 fi
 
 git -C "$SOURCE_DIR" switch -c "$BRANCH_NAME"
