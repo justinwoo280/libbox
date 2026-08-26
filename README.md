@@ -17,7 +17,8 @@ resulting source tree is built and tested.
 6. Build the four `arm64/amd64 x glibc/musl` shared libraries.
 7. Remove static/debug symbols from each `.so`.
 8. Run the strict ABI, ELF, C/C++ header, lifecycle, data-plane, and soak tests.
-9. Publish the libraries, header, and `SHA256SUMS` as workflow artifacts or a release.
+9. For releases, create a release-tag branch containing the patched sing-box source.
+10. Publish the libraries, header, and `SHA256SUMS` as workflow artifacts or a release.
 
 The source repository, source ref, and output directory are configuration. No
 credentials or personal remote URLs belong in this repository.
@@ -75,6 +76,8 @@ TLS; use a link-time dependency or startup `LD_PRELOAD`.
 The local FFI implementation and test fixtures are exported into the ordered
 `patches/series`; remote workflows always apply that series to a clean source
 checkout.
+The Go runtime musl patch is separate from this series and is never included in
+the patched sing-box release branch.
 
 ## Patch policy
 

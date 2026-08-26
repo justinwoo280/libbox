@@ -3,10 +3,10 @@
 There are two possible meanings for an "upstream branch". They should not be
 mixed.
 
-## Recommended model: automation repository stays small
+## Automation branch
 
-Keep source history in the configured sing-box fork and keep this repository
-limited to automation and patches:
+Keep source history in the configured sing-box fork and keep the `main` branch
+of this repository limited to automation and patches:
 
 ```text
 libbox/main
@@ -19,19 +19,19 @@ sing-box fork/1.13.x
 sing-box fork/v1.13.x tags
 ```
 
-The workflow fetches a branch or tag into a temporary checkout, applies the
-patch series, and publishes artifacts. A successful build can be named with
-the source tag and patch revision without copying source history into libbox.
+CI fetches a branch or tag into a temporary checkout and applies the patch
+series without changing `main`.
 
-This is the default used by the local scripts.
+## Release source branches
 
-## Alternative model: source mirror branches
+After the native release matrix passes, the release workflow creates a branch
+named exactly like the libbox release tag, for example
+`libbox-v1.13.11-mod.7-r1`. Its parent is the selected sing-box source tag and
+its tree is the sing-box source with `patches/series` applied.
 
-If downstream consumers require a browsable patched source branch, a workflow
-can create a branch such as `build/v1.13.11-mod.7` in a dedicated downstream
-source repository. That branch contains the source snapshot plus applied
-patches. It should not be created in this automation repository because it
-would turn libbox into a second source mirror and make reviews noisy.
+The branch does not contain the libbox automation files and does not contain
+`go_musl_cshared.patch`. That patch is applied only to the build runner's
+GOROOT.
 
 ## Current remote policy
 
@@ -39,8 +39,9 @@ The automation and release destination is `justinwoo280/libbox`. Current policy:
 
 - CI publishes short-lived workflow artifacts;
 - releases are manually triggered and immutable;
-- patched source branches are not created;
+- release-tag branches contain the corresponding patched sing-box source;
 - the GitHub Actions token only writes during the protected release job.
 
-If a browsable downstream source branch becomes necessary, create it in a
-dedicated source repository rather than mixing source history into this one.
+Because the source branch and GitHub Release tag share a name, use fully
+qualified refs (`refs/heads/...` or `refs/tags/...`) in Git commands where the
+name would otherwise be ambiguous.

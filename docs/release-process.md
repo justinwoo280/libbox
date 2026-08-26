@@ -28,20 +28,29 @@ The daily run uses `1.13.x` and therefore serves as the patch-drift detector.
 
 ## Publishing
 
-Publishing is intentionally manual. Use an immutable source tag or commit and
-a new release tag in this automation repository:
+Publishing is intentionally manual. Use an immutable sing-box source tag and a
+new release tag in this automation repository:
 
 ```sh
 gh workflow run release.yml \
-  -f source_ref=2f6e8f48befcf5fa1c1db7200ca39733740f990f \
+  -f source_ref=v1.13.11-mod.7 \
   -f release_tag=libbox-v1.13.11-mod.7-r1 \
   -f prerelease=true
 ```
 
-The release job only runs after both native jobs pass. It downloads exactly two
-architecture packages, verifies their individual checksums, creates a top-level
-`SHA256SUMS`, emits GitHub build provenance attestations, and creates an
-immutable GitHub Release. It fails if the requested release tag already exists.
+After both native jobs pass, the workflow creates a branch whose name exactly
+matches `release_tag`. The branch is based on the requested sing-box source tag
+and contains the patched sing-box tree. It includes the Makefile, C ABI, libbox
+lifecycle, and FFI test changes from `patches/series`.
+
+The Go runtime patch is deliberately excluded from this branch. It remains in
+the automation repository and is only applied to the build runner's GOROOT.
+
+The release job then downloads exactly two architecture packages, verifies
+their individual checksums, creates a top-level `SHA256SUMS`, emits GitHub build
+provenance attestations, and creates an immutable GitHub Release. It fails if
+the requested release tag already exists. Re-running is allowed only when an
+existing source branch has exactly the same Git tree.
 
 Configure protection rules on the `release` GitHub Environment when approval
 is required before publishing.

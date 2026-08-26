@@ -29,6 +29,8 @@ jobs:
             [[ -z "$patch" || "$patch" == \#* ]] && continue
             test -s "patches/$patch"
           done < patches/series
+          ! grep -Fxq 'go_musl_cshared.patch' patches/series
+          ! grep -E '^\+\+\+ b/(release/go_musl_cshared\.patch|src/runtime/)' patches/000*.patch
           test -s patches/go_musl_cshared.patch
           git diff --check
 

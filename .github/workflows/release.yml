@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Immutable sing-box source tag or commit
+        description: Immutable sing-box source tag
         required: true
       release_tag:
         description: New tag in this repository, for example libbox-v1.13.11-mod.7-r1
@@ -25,7 +25,26 @@ permissions:
   attestations: write
 
 jobs:
+  validate-inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate source and release tags
+        env:
+          SOURCE_TAG: ${{ inputs.source_ref }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/common.sh
+          git check-ref-format "refs/tags/$SOURCE_TAG"
+          git check-ref-format "refs/heads/$RELEASE_TAG"
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          git ls-remote --exit-code --tags "$SOURCE_REPOSITORY" "refs/tags/$SOURCE_TAG"
+
   native-build:
+    needs: validate-inputs
     uses: ./.github/workflows/build.yml
     with:
       source_ref: ${{ inputs.source_ref }}
@@ -37,6 +56,20 @@ jobs:
     environment: release
     steps:
       - uses: actions/checkout@v7
+      - name: Prepare patched sing-box source
+        run: >-
+          ./scripts/prepare-source.sh
+          --ref "${{ inputs.source_ref }}"
+          --dir "$RUNNER_TEMP/sing-box"
+      - name: Publish source-only release branch
+        env:
+          PUBLISH_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        run: >-
+          ./scripts/publish-source-branch.sh
+          --dir "$RUNNER_TEMP/sing-box"
+          --source-tag "${{ inputs.source_ref }}"
+          --branch "${{ inputs.release_tag }}"
+          --remote "$PUBLISH_REMOTE"
       - name: Download native packages
         uses: actions/download-artifact@v8
         with:
@@ -65,6 +98,10 @@ jobs:
 
           Every package passed the 271-check C ABI suite on its native architecture,
           plus Python glibc loading and Alpine startup-preload real-egress tests.
+
+          The patched sing-box source is available in branch `${{ inputs.release_tag }}`.
+          This branch contains only the sing-box source patch series; the Go runtime
+          patch is build-time-only and is not included.
 
           musl late dlopen is unsupported because Go c-shared uses initial-exec TLS;
           link the library at build time or load it at process startup.
