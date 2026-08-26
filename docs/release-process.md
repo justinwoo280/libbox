@@ -19,7 +19,7 @@ Each architecture job performs the following gates:
 5. strip static/debug symbols;
 6. run 271 C ABI checks for each libc target;
 7. run Python glibc and Alpine loader tests with real external egress;
-8. create a deterministic architecture package and checksum.
+8. create deterministic glibc and musl target packages for that architecture.
 
 Packages also contain source/build metadata, Go module build information, the
 patch-set checksums, runtime loading notes, and the upstream license.
@@ -49,11 +49,13 @@ The workflow also removes the upstream `.github/workflows` directory: those
 files are not runtime source and must not be imported as executable automation
 into the libbox repository.
 
-The release job then downloads exactly two architecture packages, verifies
-their individual checksums, creates a top-level `SHA256SUMS`, emits GitHub build
-provenance attestations, and creates an immutable GitHub Release. It fails if
-the requested release tag already exists. Re-running is allowed only when an
-existing source branch has exactly the same Git tree.
+The release job then requires exactly four packages (`amd64-glibc`,
+`amd64-musl`, `arm64-glibc`, and `arm64-musl`), creates a top-level
+`SHA256SUMS`, emits GitHub build provenance attestations, and creates an
+immutable GitHub Release. Each package contains one `.so`, `singbox.h`, internal
+checksums, build metadata, module information, runtime notes, and the license.
+The workflow fails if the requested release tag already exists. Re-running is
+allowed only when an existing source branch has exactly the same Git tree.
 
 Configure protection rules on the `release` GitHub Environment when approval
 is required before publishing.

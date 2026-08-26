@@ -18,7 +18,7 @@ resulting source tree is built and tested.
 7. Remove static/debug symbols from each `.so`.
 8. Run the strict ABI, ELF, C/C++ header, lifecycle, data-plane, and soak tests.
 9. For releases, create a release-tag branch containing the patched sing-box source.
-10. Publish the libraries, header, and `SHA256SUMS` as workflow artifacts or a release.
+10. Publish four arch-libc packages and a top-level `SHA256SUMS`.
 
 The source repository, source ref, and output directory are configuration. No
 credentials or personal remote URLs belong in this repository.

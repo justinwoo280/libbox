@@ -81,12 +81,12 @@ jobs:
         run: |
           set -euo pipefail
           cd release-artifacts
+          shopt -s nullglob
           packages=(libbox-*.tar.xz)
-          checksums=(libbox-*.tar.xz.sha256)
-          test "${#packages[@]}" -eq 2
-          test "${#checksums[@]}" -eq 2
-          for checksum in "${checksums[@]}"; do
-            sha256sum -c "$checksum"
+          test "${#packages[@]}" -eq 4
+          for target in amd64-glibc amd64-musl arm64-glibc arm64-musl; do
+            matches=(libbox-*-$target.tar.xz)
+            test "${#matches[@]}" -eq 1
           done
           sha256sum "${packages[@]}" > SHA256SUMS
           cat > RELEASE-NOTES.md <<'EOF'
@@ -125,6 +125,5 @@ jobs:
           fi
           gh release create "$RELEASE_TAG" \
             release-artifacts/libbox-*.tar.xz \
-            release-artifacts/libbox-*.tar.xz.sha256 \
             release-artifacts/SHA256SUMS \
             "${options[@]}"
