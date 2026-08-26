@@ -33,6 +33,7 @@ type CommandServer struct {
 	urlTestUpdate *observable.Subscriber[struct{}]
 	modeUpdate    *observable.Subscriber[struct{}]
 	logReset      chan struct{}
+	connections   map[net.Conn]struct{}
 
 	closedConnections []Connection
 }
@@ -52,6 +53,7 @@ func NewCommandServer(handler CommandServerHandler, maxLines int32) *CommandServ
 		urlTestUpdate: observable.NewSubscriber[struct{}](1),
 		modeUpdate:    observable.NewSubscriber[struct{}](1),
 		logReset:      make(chan struct{}, 1),
+		connections:   make(map[net.Conn]struct{}),
 	}
 	server.observer = observable.NewObserver[string](server.subscriber, 64)
 	return server
@@ -110,10 +112,20 @@ func (s *CommandServer) listenTCP() error {
 }
 
 func (s *CommandServer) Close() error {
-	return common.Close(
+	err := common.Close(
 		s.listener,
 		s.observer,
 	)
+	s.access.Lock()
+	connections := make([]net.Conn, 0, len(s.connections))
+	for conn := range s.connections {
+		connections = append(connections, conn)
+	}
+	s.access.Unlock()
+	for _, conn := range connections {
+		conn.Close()
+	}
+	return err
 }
 
 func (s *CommandServer) loopConnection(listener net.Listener) {
@@ -122,14 +134,22 @@ func (s *CommandServer) loopConnection(listener net.Listener) {
 		if err != nil {
 			return
 		}
-		go func() {
+		s.access.Lock()
+		s.connections[conn] = struct{}{}
+		s.access.Unlock()
+		go func(conn net.Conn) {
+			defer func() {
+				s.access.Lock()
+				delete(s.connections, conn)
+				s.access.Unlock()
+			}()
 			hErr := s.handleConnection(conn)
-			if hErr != nil && !E.IsClosed(err) {
+			if hErr != nil && !E.IsClosed(hErr) {
 				if debug.Enabled {
 					log.Warn("log-server: process connection: ", hErr)
 				}
 			}
-		}()
+		}(conn)
 	}
 }
 

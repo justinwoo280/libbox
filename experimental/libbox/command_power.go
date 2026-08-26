@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/varbin"
 )
 
@@ -46,7 +47,11 @@ func (c *CommandClient) ServiceClose() error {
 }
 
 func (s *CommandServer) handleServiceClose(conn net.Conn) error {
-	rErr := s.service.Close()
+	service := s.service
+	if service == nil {
+		return writeError(conn, E.New("service not ready"))
+	}
+	rErr := service.Close()
 	s.handler.PostServiceClose()
 	err := binary.Write(conn, binary.BigEndian, rErr != nil)
 	if err != nil {
