@@ -1,0 +1,1229 @@
+diff --git a/Makefile b/Makefile
+index 1a1138cc7a85245405412cb2bc72d85cf8ed308e..a1af705bd57e4a4cbbefd7fb34bc83c4ef6dd20e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -253,6 +253,43 @@ lib_install:
+ 	go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
+ 	go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+ 
++FFI_TAGS ?= $(TAGS)
++FFI_LDFLAGS = $(shell cat release/LDFLAGS)
++FFI_PARAMS = -trimpath -tags "$(FFI_TAGS)" -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$(VERSION)' $(FFI_LDFLAGS) -s -w -buildid="
++FFI_DIST = dist/ffi
++FFI_TARGETS ?= arm64-glibc amd64-glibc arm64-musl amd64-musl
++
++# Builds the c-shared FFI library (experimental/libffi) for arm64/amd64 against
++# glibc 2.34 (RHEL9 baseline) and musl 1.2.4 (Alpine 3.18 baseline), using
++# zig cc as the cross C compiler. Output: dist/ffi/libsingbox-*-{glibc,musl}.so
++# plus dist/ffi/singbox.h. Requires: go, zig (zig cc), and the Go runtime musl
++# c-shared constructor fix (golang/go#13492) applied to GOROOT for musl targets.
++# Note: link the .so into your executable; dlopen() of Go c-shared libraries is
++# not supported on musl (initial-exec TLS, golang/go#54805).
++.PHONY: lib_cgo
++lib_cgo:
++	@mkdir -p $(FFI_DIST)
++	@rm -f $(FFI_DIST)/libsingbox-*.so $(FFI_DIST)/libsingbox-*.h $(FFI_DIST)/libsingbox-*.upx $(FFI_DIST)/singbox.h $(FFI_DIST)/SHA256SUMS
++	@built=0; for spec in \
++		"arm64 glibc aarch64-linux-gnu.2.34" \
++		"amd64 glibc x86_64-linux-gnu.2.34" \
++		"arm64 musl aarch64-linux-musl" \
++		"amd64 musl x86_64-linux-musl"; do \
++		set -- $$spec; \
++		target="$$1-$$2"; \
++		case " $(FFI_TARGETS) " in *" $$target "*) ;; *) continue ;; esac; \
++		echo "==> building libsingbox-$$target.so ($$3)"; \
++		CGO_ENABLED=1 GOOS=linux GOARCH=$$1 GOTOOLCHAIN=local \
++			CC="zig cc -target $$3" CXX="zig c++ -target $$3" \
++			go build -buildmode=c-shared $(FFI_PARAMS) \
++				-o $(FFI_DIST)/libsingbox-$$target.so ./experimental/libffi || exit 1; \
++		if [ $$built -eq 0 ]; then cp $(FFI_DIST)/libsingbox-$$target.h $(FFI_DIST)/singbox.h; fi; \
++		rm -f $(FFI_DIST)/libsingbox-$$target.h; \
++		built=$$((built + 1)); \
++	done; \
++	[ $$built -gt 0 ] || { echo "no valid FFI_TARGETS selected" >&2; exit 1; }
++	@ls -la $(FFI_DIST)
++
+ docs:
+ 	venv/bin/mkdocs serve
+ 
+diff --git a/experimental/libbox/command_power.go b/experimental/libbox/command_power.go
+index 0090649000fec9c75a1836598f21f64edb382e14..932c7d73cc27ff1f22be61f8c3cf223bc89089be 100644
+--- a/experimental/libbox/command_power.go
++++ b/experimental/libbox/command_power.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/binary"
+ 	"net"
+ 
++	E "github.com/sagernet/sing/common/exceptions"
+ 	"github.com/sagernet/sing/common/varbin"
+ )
+ 
+@@ -46,7 +47,11 @@ func (c *CommandClient) ServiceClose() error {
+ }
+ 
+ func (s *CommandServer) handleServiceClose(conn net.Conn) error {
+-	rErr := s.service.Close()
++	service := s.service
++	if service == nil {
++		return writeError(conn, E.New("service not ready"))
++	}
++	rErr := service.Close()
+ 	s.handler.PostServiceClose()
+ 	err := binary.Write(conn, binary.BigEndian, rErr != nil)
+ 	if err != nil {
+diff --git a/experimental/libbox/command_server.go b/experimental/libbox/command_server.go
+index a5aa85ad94d57ccd96db901ae2c360693bfe051c..b3a615d981dab171a0fa3de52faa943724ec8117 100644
+--- a/experimental/libbox/command_server.go
++++ b/experimental/libbox/command_server.go
+@@ -33,6 +33,7 @@ type CommandServer struct {
+ 	urlTestUpdate *observable.Subscriber[struct{}]
+ 	modeUpdate    *observable.Subscriber[struct{}]
+ 	logReset      chan struct{}
++	connections   map[net.Conn]struct{}
+ 
+ 	closedConnections []Connection
+ }
+@@ -52,6 +53,7 @@ func NewCommandServer(handler CommandServerHandler, maxLines int32) *CommandServ
+ 		urlTestUpdate: observable.NewSubscriber[struct{}](1),
+ 		modeUpdate:    observable.NewSubscriber[struct{}](1),
+ 		logReset:      make(chan struct{}, 1),
++		connections:   make(map[net.Conn]struct{}),
+ 	}
+ 	server.observer = observable.NewObserver[string](server.subscriber, 64)
+ 	return server
+@@ -110,10 +112,20 @@ func (s *CommandServer) listenTCP() error {
+ }
+ 
+ func (s *CommandServer) Close() error {
+-	return common.Close(
++	err := common.Close(
+ 		s.listener,
+ 		s.observer,
+ 	)
++	s.access.Lock()
++	connections := make([]net.Conn, 0, len(s.connections))
++	for conn := range s.connections {
++		connections = append(connections, conn)
++	}
++	s.access.Unlock()
++	for _, conn := range connections {
++		conn.Close()
++	}
++	return err
+ }
+ 
+ func (s *CommandServer) loopConnection(listener net.Listener) {
+@@ -122,14 +134,22 @@ func (s *CommandServer) loopConnection(listener net.Listener) {
+ 		if err != nil {
+ 			return
+ 		}
+-		go func() {
++		s.access.Lock()
++		s.connections[conn] = struct{}{}
++		s.access.Unlock()
++		go func(conn net.Conn) {
++			defer func() {
++				s.access.Lock()
++				delete(s.connections, conn)
++				s.access.Unlock()
++			}()
+ 			hErr := s.handleConnection(conn)
+-			if hErr != nil && !E.IsClosed(err) {
++			if hErr != nil && !E.IsClosed(hErr) {
+ 				if debug.Enabled {
+ 					log.Warn("log-server: process connection: ", hErr)
+ 				}
+ 			}
+-		}()
++		}(conn)
+ 	}
+ }
+ 
+diff --git a/experimental/libffi/command.go b/experimental/libffi/command.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e24ac6c940e302d723971e705bfaf65269920774
+--- /dev/null
++++ b/experimental/libffi/command.go
+@@ -0,0 +1,620 @@
++package main
++
++/*
++#include <stdlib.h>
++
++typedef struct {
++	void *user_data;
++	char *(*service_reload)(void *user_data);
++	void (*post_service_close)(void *user_data);
++	void (*get_system_proxy_status)(void *user_data, int *available, int *enabled);
++	char *(*set_system_proxy_enabled)(void *user_data, int enabled);
++} SingboxCommandServerHandler;
++
++static char *ffi_server_service_reload(SingboxCommandServerHandler *handler) {
++	return handler->service_reload ? handler->service_reload(handler->user_data) : 0;
++}
++
++static void ffi_server_post_service_close(SingboxCommandServerHandler *handler) {
++	if (handler->post_service_close) {
++		handler->post_service_close(handler->user_data);
++	}
++}
++
++static void ffi_server_get_system_proxy_status(SingboxCommandServerHandler *handler, int *available, int *enabled) {
++	*available = 0;
++	*enabled = 0;
++	if (handler->get_system_proxy_status) {
++		handler->get_system_proxy_status(handler->user_data, available, enabled);
++	}
++}
++
++static char *ffi_server_set_system_proxy_enabled(SingboxCommandServerHandler *handler, int enabled) {
++	return handler->set_system_proxy_enabled ? handler->set_system_proxy_enabled(handler->user_data, enabled) : 0;
++}
++
++typedef struct {
++	void *user_data;
++	void (*connected)(void *user_data);
++	void (*disconnected)(void *user_data, const char *message);
++	void (*clear_logs)(void *user_data);
++	void (*write_logs)(void *user_data, const char *messages_json);
++	void (*write_status)(void *user_data, const char *status_json);
++	void (*write_groups)(void *user_data, const char *groups_json);
++	void (*initialize_clash_mode)(void *user_data, const char *mode_list_json, const char *current_mode);
++	void (*update_clash_mode)(void *user_data, const char *new_mode);
++	void (*write_connections)(void *user_data, const char *connections_json);
++} SingboxCommandClientHandler;
++
++static void ffi_client_connected(SingboxCommandClientHandler *handler) {
++	if (handler->connected) {
++		handler->connected(handler->user_data);
++	}
++}
++
++static void ffi_client_disconnected(SingboxCommandClientHandler *handler, const char *message) {
++	if (handler->disconnected) {
++		handler->disconnected(handler->user_data, message);
++	}
++}
++
++static void ffi_client_clear_logs(SingboxCommandClientHandler *handler) {
++	if (handler->clear_logs) {
++		handler->clear_logs(handler->user_data);
++	}
++}
++
++static void ffi_client_write_logs(SingboxCommandClientHandler *handler, const char *messages_json) {
++	if (handler->write_logs) {
++		handler->write_logs(handler->user_data, messages_json);
++	}
++}
++
++static void ffi_client_write_status(SingboxCommandClientHandler *handler, const char *status_json) {
++	if (handler->write_status) {
++		handler->write_status(handler->user_data, status_json);
++	}
++}
++
++static void ffi_client_write_groups(SingboxCommandClientHandler *handler, const char *groups_json) {
++	if (handler->write_groups) {
++		handler->write_groups(handler->user_data, groups_json);
++	}
++}
++
++static void ffi_client_initialize_clash_mode(SingboxCommandClientHandler *handler, const char *mode_list_json, const char *current_mode) {
++	if (handler->initialize_clash_mode) {
++		handler->initialize_clash_mode(handler->user_data, mode_list_json, current_mode);
++	}
++}
++
++static void ffi_client_update_clash_mode(SingboxCommandClientHandler *handler, const char *new_mode) {
++	if (handler->update_clash_mode) {
++		handler->update_clash_mode(handler->user_data, new_mode);
++	}
++}
++
++static void ffi_client_write_connections(SingboxCommandClientHandler *handler, const char *connections_json) {
++	if (handler->write_connections) {
++		handler->write_connections(handler->user_data, connections_json);
++	}
++}
++
++// Handler tables are copied onto the heap at construction time, so callers
++// may pass stack, static or heap allocated structs. The library frees the
++// copy when the handle is closed.
++
++static SingboxCommandServerHandler *ffi_server_handler_dup(SingboxCommandServerHandler *source) {
++	SingboxCommandServerHandler *copy = (SingboxCommandServerHandler *) malloc(sizeof(SingboxCommandServerHandler));
++	if (copy != 0) {
++		*copy = *source;
++	}
++	return copy;
++}
++
++static void ffi_server_handler_free(SingboxCommandServerHandler *handler) {
++	free(handler);
++}
++
++static SingboxCommandClientHandler *ffi_client_handler_dup(SingboxCommandClientHandler *source) {
++	SingboxCommandClientHandler *copy = (SingboxCommandClientHandler *) malloc(sizeof(SingboxCommandClientHandler));
++	if (copy != 0) {
++		*copy = *source;
++	}
++	return copy;
++}
++
++static void ffi_client_handler_free(SingboxCommandClientHandler *handler) {
++	free(handler);
++}
++*/
++import "C"
++
++import (
++	"errors"
++	"sync"
++	"sync/atomic"
++	"unsafe"
++
++	"github.com/sagernet/sing-box/experimental/libbox"
++)
++
++type ffiCommandServerHandler struct {
++	access   sync.Mutex
++	active   int
++	released bool
++	wait     chan struct{}
++	handler  *C.SingboxCommandServerHandler
++	service  atomic.Int64
++}
++
++var _ libbox.CommandServerHandler = (*ffiCommandServerHandler)(nil)
++
++func (h *ffiCommandServerHandler) guard(callback func()) {
++	h.access.Lock()
++	if h.released {
++		h.access.Unlock()
++		return
++	}
++	h.active++
++	h.access.Unlock()
++	defer h.finishCallback()
++	callback()
++}
++
++func (h *ffiCommandServerHandler) finishCallback() {
++	var handler *C.SingboxCommandServerHandler
++	h.access.Lock()
++	h.active--
++	if h.released && h.active == 0 {
++		handler = h.handler
++		h.handler = nil
++		if h.wait != nil {
++			close(h.wait)
++		}
++	}
++	h.access.Unlock()
++	if handler != nil {
++		C.ffi_server_handler_free(handler)
++	}
++}
++
++func (h *ffiCommandServerHandler) release() {
++	var handler *C.SingboxCommandServerHandler
++	var wait chan struct{}
++	h.access.Lock()
++	if !h.released {
++		h.released = true
++		if h.active == 0 {
++			handler = h.handler
++			h.handler = nil
++		} else {
++			h.wait = make(chan struct{})
++			wait = h.wait
++		}
++	}
++	h.access.Unlock()
++	if wait != nil {
++		<-wait
++		return
++	}
++	if handler != nil {
++		C.ffi_server_handler_free(handler)
++	}
++}
++
++type commandServerEntry struct {
++	server  *libbox.CommandServer
++	handler *ffiCommandServerHandler
++}
++
++type commandClientEntry struct {
++	client  *libbox.CommandClient
++	handler *ffiCommandClientHandler
++}
++
++func (h *ffiCommandServerHandler) ServiceReload() error {
++	var result error
++	h.guard(func() {
++		cErr := C.ffi_server_service_reload(h.handler)
++		if cErr == nil {
++			return
++		}
++		defer C.free(unsafe.Pointer(cErr))
++		result = errors.New(C.GoString(cErr))
++	})
++	return result
++}
++
++func (h *ffiCommandServerHandler) PostServiceClose() {
++	h.guard(func() {
++		if serviceHandle := h.service.Swap(0); serviceHandle != 0 {
++			serviceStore.remove(serviceHandle)
++		}
++		C.ffi_server_post_service_close(h.handler)
++	})
++}
++
++func (h *ffiCommandServerHandler) GetSystemProxyStatus() *libbox.SystemProxyStatus {
++	status := &libbox.SystemProxyStatus{}
++	h.guard(func() {
++		var available, enabled C.int
++		C.ffi_server_get_system_proxy_status(h.handler, &available, &enabled)
++		status.Available = available != 0
++		status.Enabled = enabled != 0
++	})
++	return status
++}
++
++func (h *ffiCommandServerHandler) SetSystemProxyEnabled(isEnabled bool) error {
++	var result error
++	h.guard(func() {
++		var enabled C.int
++		if isEnabled {
++			enabled = 1
++		}
++		cErr := C.ffi_server_set_system_proxy_enabled(h.handler, enabled)
++		if cErr == nil {
++			return
++		}
++		defer C.free(unsafe.Pointer(cErr))
++		result = errors.New(C.GoString(cErr))
++	})
++	return result
++}
++
++//export singbox_new_command_server
++func singbox_new_command_server(maxLines C.int, handler *C.SingboxCommandServerHandler, outHandle *C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		if handler == nil || outHandle == nil {
++			return errors.New("singbox: nil argument")
++		}
++		if maxLines < 0 {
++			return errors.New("singbox: max lines must not be negative")
++		}
++		handlerCopy := C.ffi_server_handler_dup(handler)
++		if handlerCopy == nil {
++			return errors.New("singbox: out of memory")
++		}
++		wrapper := &ffiCommandServerHandler{handler: handlerCopy}
++		server := libbox.NewCommandServer(wrapper, int32(maxLines))
++		*outHandle = C.longlong(serverStore.add(&commandServerEntry{server: server, handler: wrapper}))
++		return nil
++	}))
++}
++
++//export singbox_command_server_start
++func singbox_command_server_start(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := serverStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command server handle")
++		}
++		return entry.server.Start()
++	}))
++}
++
++//export singbox_command_server_set_service
++func singbox_command_server_set_service(handle C.longlong, serviceHandle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := serverStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command server handle")
++		}
++		var boxService *libbox.BoxService
++		if int64(serviceHandle) != 0 {
++			var serviceLoaded bool
++			boxService, serviceLoaded = serviceStore.get(int64(serviceHandle))
++			if !serviceLoaded {
++				return errors.New("singbox: invalid service handle")
++			}
++		}
++		entry.server.SetService(boxService)
++		entry.handler.service.Store(int64(serviceHandle))
++		return nil
++	}))
++}
++
++//export singbox_command_server_write_message
++func singbox_command_server_write_message(handle C.longlong, message *C.char) *C.char {
++	return cError(catchPanic(func() error {
++		if message == nil {
++			return errors.New("singbox: nil message")
++		}
++		entry, loaded := serverStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command server handle")
++		}
++		entry.server.WriteMessage(C.GoString(message))
++		return nil
++	}))
++}
++
++//export singbox_command_server_reset_log
++func singbox_command_server_reset_log(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := serverStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command server handle")
++		}
++		entry.server.ResetLog()
++		return nil
++	}))
++}
++
++//export singbox_command_server_close
++func singbox_command_server_close(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := serverStore.remove(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command server handle")
++		}
++		err := entry.server.Close()
++		entry.handler.release()
++		return err
++	}))
++}
++
++type ffiCommandClientHandler struct {
++	access   sync.Mutex
++	active   int
++	released bool
++	wait     chan struct{}
++	handler  *C.SingboxCommandClientHandler
++}
++
++var _ libbox.CommandClientHandler = (*ffiCommandClientHandler)(nil)
++
++func (h *ffiCommandClientHandler) guard(callback func()) {
++	h.access.Lock()
++	if h.released {
++		h.access.Unlock()
++		return
++	}
++	h.active++
++	h.access.Unlock()
++	defer h.finishCallback()
++	callback()
++}
++
++func (h *ffiCommandClientHandler) finishCallback() {
++	var handler *C.SingboxCommandClientHandler
++	h.access.Lock()
++	h.active--
++	if h.released && h.active == 0 {
++		handler = h.handler
++		h.handler = nil
++		if h.wait != nil {
++			close(h.wait)
++		}
++	}
++	h.access.Unlock()
++	if handler != nil {
++		C.ffi_client_handler_free(handler)
++	}
++}
++
++func (h *ffiCommandClientHandler) release() {
++	var handler *C.SingboxCommandClientHandler
++	var wait chan struct{}
++	h.access.Lock()
++	if !h.released {
++		h.released = true
++		if h.active == 0 {
++			handler = h.handler
++			h.handler = nil
++		} else {
++			h.wait = make(chan struct{})
++			wait = h.wait
++		}
++	}
++	h.access.Unlock()
++	if wait != nil {
++		<-wait
++		return
++	}
++	if handler != nil {
++		C.ffi_client_handler_free(handler)
++	}
++}
++
++func (h *ffiCommandClientHandler) Connected() {
++	h.guard(func() {
++		C.ffi_client_connected(h.handler)
++	})
++}
++
++func (h *ffiCommandClientHandler) Disconnected(message string) {
++	cMessage := C.CString(message)
++	defer C.free(unsafe.Pointer(cMessage))
++	h.guard(func() {
++		C.ffi_client_disconnected(h.handler, cMessage)
++	})
++}
++
++func (h *ffiCommandClientHandler) ClearLogs() {
++	h.guard(func() {
++		C.ffi_client_clear_logs(h.handler)
++	})
++}
++
++func (h *ffiCommandClientHandler) WriteLogs(messageList libbox.StringIterator) {
++	var messages []string
++	for messageList.HasNext() {
++		messages = append(messages, messageList.Next())
++	}
++	cMessages := jsonString(messages)
++	defer C.free(unsafe.Pointer(cMessages))
++	h.guard(func() {
++		C.ffi_client_write_logs(h.handler, cMessages)
++	})
++}
++
++func (h *ffiCommandClientHandler) WriteStatus(message *libbox.StatusMessage) {
++	cStatus := jsonString(message)
++	defer C.free(unsafe.Pointer(cStatus))
++	h.guard(func() {
++		C.ffi_client_write_status(h.handler, cStatus)
++	})
++}
++
++func (h *ffiCommandClientHandler) WriteGroups(message libbox.OutboundGroupIterator) {
++	var groups []*libbox.OutboundGroup
++	for message.HasNext() {
++		groups = append(groups, message.Next())
++	}
++	cGroups := jsonString(groups)
++	defer C.free(unsafe.Pointer(cGroups))
++	h.guard(func() {
++		C.ffi_client_write_groups(h.handler, cGroups)
++	})
++}
++
++func (h *ffiCommandClientHandler) InitializeClashMode(modeList libbox.StringIterator, currentMode string) {
++	var modes []string
++	for modeList.HasNext() {
++		modes = append(modes, modeList.Next())
++	}
++	cModes := jsonString(modes)
++	defer C.free(unsafe.Pointer(cModes))
++	cCurrentMode := C.CString(currentMode)
++	defer C.free(unsafe.Pointer(cCurrentMode))
++	h.guard(func() {
++		C.ffi_client_initialize_clash_mode(h.handler, cModes, cCurrentMode)
++	})
++}
++
++func (h *ffiCommandClientHandler) UpdateClashMode(newMode string) {
++	cNewMode := C.CString(newMode)
++	defer C.free(unsafe.Pointer(cNewMode))
++	h.guard(func() {
++		C.ffi_client_update_clash_mode(h.handler, cNewMode)
++	})
++}
++
++func (h *ffiCommandClientHandler) WriteConnections(message *libbox.Connections) {
++	// The server only fills the raw input list; select the full set so the
++	// serialized payload is not empty (the mobile client filters itself).
++	message.FilterState(libbox.ConnectionStateAll)
++	var connections []*libbox.Connection
++	iterator := message.Iterator()
++	for iterator.HasNext() {
++		connections = append(connections, iterator.Next())
++	}
++	cConnections := jsonString(connections)
++	defer C.free(unsafe.Pointer(cConnections))
++	h.guard(func() {
++		C.ffi_client_write_connections(h.handler, cConnections)
++	})
++}
++
++//export singbox_new_command_client
++func singbox_new_command_client(handler *C.SingboxCommandClientHandler, command C.int, statusInterval C.longlong, outHandle *C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		if handler == nil || outHandle == nil {
++			return errors.New("singbox: nil argument")
++		}
++		if command < C.int(libbox.CommandLog) || command > C.int(libbox.CommandGetDeprecatedNotes) {
++			return errors.New("singbox: invalid command")
++		}
++		switch int32(command) {
++		case libbox.CommandLog, libbox.CommandStatus, libbox.CommandGroup, libbox.CommandConnections:
++			if statusInterval <= 0 {
++				return errors.New("singbox: status interval must be positive")
++			}
++		}
++		handlerCopy := C.ffi_client_handler_dup(handler)
++		if handlerCopy == nil {
++			return errors.New("singbox: out of memory")
++		}
++		wrapper := &ffiCommandClientHandler{handler: handlerCopy}
++		client := libbox.NewCommandClient(wrapper, &libbox.CommandClientOptions{
++			Command:        int32(command),
++			StatusInterval: int64(statusInterval),
++		})
++		*outHandle = C.longlong(clientStore.add(&commandClientEntry{client: client, handler: wrapper}))
++		return nil
++	}))
++}
++
++//export singbox_command_client_connect
++func singbox_command_client_connect(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := clientStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command client handle")
++		}
++		return entry.client.Connect()
++	}))
++}
++
++//export singbox_command_client_disconnect
++func singbox_command_client_disconnect(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := clientStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command client handle")
++		}
++		return entry.client.Disconnect()
++	}))
++}
++
++//export singbox_command_client_service_reload
++func singbox_command_client_service_reload(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := clientStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command client handle")
++		}
++		return entry.client.ServiceReload()
++	}))
++}
++
++//export singbox_command_client_service_close
++func singbox_command_client_service_close(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := clientStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command client handle")
++		}
++		return entry.client.ServiceClose()
++	}))
++}
++
++//export singbox_command_client_get_system_proxy_status
++func singbox_command_client_get_system_proxy_status(handle C.longlong, outJSON **C.char) *C.char {
++	return cError(catchPanic(func() error {
++		if outJSON == nil {
++			return errors.New("singbox: nil out parameter")
++		}
++		entry, loaded := clientStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command client handle")
++		}
++		status, err := entry.client.GetSystemProxyStatus()
++		if err != nil {
++			return err
++		}
++		*outJSON = jsonString(status)
++		return nil
++	}))
++}
++
++//export singbox_command_client_set_system_proxy_enabled
++func singbox_command_client_set_system_proxy_enabled(handle C.longlong, enabled C.int) *C.char {
++	return cError(catchPanic(func() error {
++		entry, loaded := clientStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid command client handle")
++		}
++		return entry.client.SetSystemProxyEnabled(enabled != 0)
++	}))
++}
++
++//export singbox_command_client_free
++func singbox_command_client_free(handle C.longlong) {
++	if entry, loaded := clientStore.remove(int64(handle)); loaded {
++		_ = entry.client.Disconnect()
++		entry.handler.release()
++	}
++}
+diff --git a/experimental/libffi/exports.go b/experimental/libffi/exports.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..69b0202303c98e32a9cf05ef434cc6e21920f524
+--- /dev/null
++++ b/experimental/libffi/exports.go
+@@ -0,0 +1,100 @@
++package main
++
++/*
++#include <stdlib.h>
++*/
++import "C"
++
++import (
++	"errors"
++
++	"github.com/sagernet/sing-box/experimental/libbox"
++)
++
++var (
++	serviceStore = newHandleStore[*libbox.BoxService]()
++	serverStore  = newHandleStore[*commandServerEntry]()
++	clientStore  = newHandleStore[*commandClientEntry]()
++)
++
++//export singbox_version
++func singbox_version() *C.char {
++	return cString(libbox.Version())
++}
++
++//export singbox_setup
++func singbox_setup(basePath *C.char, workingPath *C.char, tempPath *C.char, username *C.char) *C.char {
++	return cError(catchPanic(func() error {
++		if basePath == nil || workingPath == nil || tempPath == nil {
++			return errors.New("singbox: nil path")
++		}
++		return libbox.Setup(&libbox.SetupOptions{
++			BasePath:    C.GoString(basePath),
++			WorkingPath: C.GoString(workingPath),
++			TempPath:    C.GoString(tempPath),
++			Username:    C.GoString(username),
++		})
++	}))
++}
++
++//export singbox_check_config
++func singbox_check_config(configContent *C.char) *C.char {
++	return cError(catchPanic(func() error {
++		if configContent == nil {
++			return errors.New("singbox: nil config")
++		}
++		return libbox.CheckConfig(C.GoString(configContent))
++	}))
++}
++
++//export singbox_format_config
++func singbox_format_config(configContent *C.char, outContent **C.char) *C.char {
++	return cError(catchPanic(func() error {
++		if configContent == nil || outContent == nil {
++			return errors.New("singbox: nil argument")
++		}
++		result, err := libbox.FormatConfig(C.GoString(configContent))
++		if err != nil {
++			return err
++		}
++		*outContent = cString(result.Value)
++		return nil
++	}))
++}
++
++//export singbox_new_service
++func singbox_new_service(configContent *C.char, outHandle *C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		if configContent == nil || outHandle == nil {
++			return errors.New("singbox: nil argument")
++		}
++		newService, err := libbox.NewService(C.GoString(configContent), newHeadlessPlatform())
++		if err != nil {
++			return err
++		}
++		*outHandle = C.longlong(serviceStore.add(newService))
++		return nil
++	}))
++}
++
++//export singbox_service_start
++func singbox_service_start(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		boxService, loaded := serviceStore.get(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid service handle")
++		}
++		return boxService.Start()
++	}))
++}
++
++//export singbox_service_close
++func singbox_service_close(handle C.longlong) *C.char {
++	return cError(catchPanic(func() error {
++		boxService, loaded := serviceStore.remove(int64(handle))
++		if !loaded {
++			return errors.New("singbox: invalid service handle")
++		}
++		return boxService.Close()
++	}))
++}
+diff --git a/experimental/libffi/main.go b/experimental/libffi/main.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..37e585468bda937c94600b8fc6b57a40379fa8c8
+--- /dev/null
++++ b/experimental/libffi/main.go
+@@ -0,0 +1,6 @@
++package main
++
++import "C"
++
++func main() {
++}
+diff --git a/experimental/libffi/memory.go b/experimental/libffi/memory.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..37487f4db140863f97c62acd71481eb78668efa6
+--- /dev/null
++++ b/experimental/libffi/memory.go
+@@ -0,0 +1,99 @@
++package main
++
++/*
++#include <stdlib.h>
++*/
++import "C"
++
++import (
++	"encoding/json"
++	"errors"
++	"sync"
++	"sync/atomic"
++	"unsafe"
++)
++
++//export singbox_free_string
++func singbox_free_string(value *C.char) {
++	if value != nil {
++		C.free(unsafe.Pointer(value))
++	}
++}
++
++func cString(value string) *C.char {
++	return C.CString(value)
++}
++
++func cError(err error) *C.char {
++	if err == nil {
++		return nil
++	}
++	return C.CString(err.Error())
++}
++
++func jsonString(value any) *C.char {
++	content, err := json.Marshal(value)
++	if err != nil {
++		return C.CString("{}")
++	}
++	return C.CString(string(content))
++}
++
++func catchPanic(callback func() error) (err error) {
++	defer func() {
++		if recovered := recover(); recovered != nil {
++			err = errors.New(recoveredToString(recovered))
++		}
++	}()
++	return callback()
++}
++
++func recoveredToString(value any) string {
++	switch value := value.(type) {
++	case error:
++		return "panic: " + value.Error()
++	case string:
++		return "panic: " + value
++	default:
++		content, _ := json.Marshal(value)
++		return "panic: " + string(content)
++	}
++}
++
++type handleStore[T any] struct {
++	access  sync.Mutex
++	handles map[int64]T
++}
++
++var nextHandleID atomic.Int64
++
++func newHandleStore[T any]() *handleStore[T] {
++	return &handleStore[T]{
++		handles: make(map[int64]T),
++	}
++}
++
++func (s *handleStore[T]) add(value T) int64 {
++	s.access.Lock()
++	defer s.access.Unlock()
++	id := nextHandleID.Add(1)
++	s.handles[id] = value
++	return id
++}
++
++func (s *handleStore[T]) get(id int64) (T, bool) {
++	s.access.Lock()
++	defer s.access.Unlock()
++	value, loaded := s.handles[id]
++	return value, loaded
++}
++
++func (s *handleStore[T]) remove(id int64) (T, bool) {
++	s.access.Lock()
++	defer s.access.Unlock()
++	value, loaded := s.handles[id]
++	if loaded {
++		delete(s.handles, id)
++	}
++	return value, loaded
++}
+diff --git a/experimental/libffi/platform_stub.go b/experimental/libffi/platform_stub.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7f8a791907a074669baf53b642431c4c52c5ee9
+--- /dev/null
++++ b/experimental/libffi/platform_stub.go
+@@ -0,0 +1,233 @@
++package main
++
++import (
++	"errors"
++	"net"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing/common/control"
++)
++
++// linux IFF_* values expected by libbox linkFlags()
++const (
++	iffUp           = 1 << 0
++	iffBroadcast    = 1 << 1
++	iffLoopback     = 1 << 3
++	iffPointToPoint = 1 << 4
++	iffMulticast    = 1 << 12
++)
++
++var _ libbox.PlatformInterface = (*headlessPlatform)(nil)
++
++type headlessPlatform struct {
++	access      sync.Mutex
++	finder      *control.DefaultInterfaceFinder
++	monitorDone chan struct{}
++}
++
++func newHeadlessPlatform() *headlessPlatform {
++	finder := control.NewDefaultInterfaceFinder()
++	finder.Update()
++	return &headlessPlatform{finder: finder}
++}
++
++func (p *headlessPlatform) LocalDNSTransport() libbox.LocalDNSTransport {
++	return nil
++}
++
++func (p *headlessPlatform) UsePlatformAutoDetectInterfaceControl() bool {
++	return false
++}
++
++func (p *headlessPlatform) AutoDetectInterfaceControl(fd int32) error {
++	return nil
++}
++
++func (p *headlessPlatform) OpenTun(options libbox.TunOptions) (int32, error) {
++	return -1, errors.New("tun is not supported in the sing-box FFI build")
++}
++
++func (p *headlessPlatform) UseProcFS() bool {
++	return true
++}
++
++func (p *headlessPlatform) FindConnectionOwner(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32) (*libbox.ConnectionOwner, error) {
++	return nil, errors.New("connection owner lookup is not supported")
++}
++
++func (p *headlessPlatform) StartDefaultInterfaceMonitor(listener libbox.InterfaceUpdateListener) error {
++	p.access.Lock()
++	defer p.access.Unlock()
++	if p.monitorDone != nil {
++		return errors.New("interface monitor already started")
++	}
++	done := make(chan struct{})
++	p.monitorDone = done
++	go p.monitorLoop(listener, done)
++	return nil
++}
++
++func (p *headlessPlatform) CloseDefaultInterfaceMonitor(listener libbox.InterfaceUpdateListener) error {
++	p.access.Lock()
++	defer p.access.Unlock()
++	if p.monitorDone == nil {
++		return nil
++	}
++	close(p.monitorDone)
++	p.monitorDone = nil
++	return nil
++}
++
++func (p *headlessPlatform) monitorLoop(listener libbox.InterfaceUpdateListener, done chan struct{}) {
++	ticker := time.NewTicker(3 * time.Second)
++	defer ticker.Stop()
++	var lastIndex int
++	for {
++		p.finder.Update()
++		if defaultInterface := p.defaultInterface(); defaultInterface != nil && defaultInterface.Index != lastIndex {
++			lastIndex = defaultInterface.Index
++			listener.UpdateDefaultInterface(defaultInterface.Name, int32(defaultInterface.Index), false, false)
++		}
++		select {
++		case <-done:
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
++// defaultInterface resolves the outbound interface without sending packets,
++// using the local address selected by the kernel routing table.
++func (p *headlessPlatform) defaultInterface() *control.Interface {
++	conn, err := net.Dial("udp4", "8.8.8.8:80")
++	if err != nil {
++		conn, err = net.Dial("udp6", "[2001:4860:4860::8888]:80")
++		if err != nil {
++			return nil
++		}
++	}
++	defer conn.Close()
++	localAddr, isUDPAddr := conn.LocalAddr().(*net.UDPAddr)
++	if !isUDPAddr {
++		return nil
++	}
++	defaultInterface, err := p.finder.ByAddr(localAddr.AddrPort().Addr())
++	if err != nil {
++		return nil
++	}
++	return defaultInterface
++}
++
++func (p *headlessPlatform) GetInterfaces() (libbox.NetworkInterfaceIterator, error) {
++	err := p.finder.Update()
++	if err != nil {
++		return nil, err
++	}
++	var networkInterfaces []*libbox.NetworkInterface
++	for _, netInterface := range p.finder.Interfaces() {
++		var addresses []string
++		for _, address := range netInterface.Addresses {
++			addresses = append(addresses, address.String())
++		}
++		networkInterfaces = append(networkInterfaces, &libbox.NetworkInterface{
++			Index:     int32(netInterface.Index),
++			MTU:       int32(netInterface.MTU),
++			Name:      netInterface.Name,
++			Addresses: newFFIStringIterator(addresses),
++			Flags:     convertFlags(netInterface.Flags),
++			Type:      libbox.InterfaceTypeOther,
++		})
++	}
++	return newFFINetworkInterfaceIterator(networkInterfaces), nil
++}
++
++func convertFlags(flags net.Flags) int32 {
++	var value int32
++	if flags&net.FlagUp != 0 {
++		value |= iffUp
++	}
++	if flags&net.FlagBroadcast != 0 {
++		value |= iffBroadcast
++	}
++	if flags&net.FlagLoopback != 0 {
++		value |= iffLoopback
++	}
++	if flags&net.FlagPointToPoint != 0 {
++		value |= iffPointToPoint
++	}
++	if flags&net.FlagMulticast != 0 {
++		value |= iffMulticast
++	}
++	return value
++}
++
++func (p *headlessPlatform) UnderNetworkExtension() bool {
++	return false
++}
++
++func (p *headlessPlatform) IncludeAllNetworks() bool {
++	return false
++}
++
++func (p *headlessPlatform) ReadWIFIState() *libbox.WIFIState {
++	return nil
++}
++
++func (p *headlessPlatform) SystemCertificates() libbox.StringIterator {
++	return newFFIStringIterator(nil)
++}
++
++func (p *headlessPlatform) ClearDNSCache() {
++}
++
++func (p *headlessPlatform) SendNotification(notification *libbox.Notification) error {
++	return nil
++}
++
++type ffiStringIterator struct {
++	values []string
++}
++
++func newFFIStringIterator(values []string) *ffiStringIterator {
++	return &ffiStringIterator{values: values}
++}
++
++func (i *ffiStringIterator) Len() int32 {
++	return int32(len(i.values))
++}
++
++func (i *ffiStringIterator) HasNext() bool {
++	return len(i.values) > 0
++}
++
++func (i *ffiStringIterator) Next() string {
++	if len(i.values) == 0 {
++		return ""
++	}
++	value := i.values[0]
++	i.values = i.values[1:]
++	return value
++}
++
++type ffiNetworkInterfaceIterator struct {
++	values []*libbox.NetworkInterface
++}
++
++func newFFINetworkInterfaceIterator(values []*libbox.NetworkInterface) *ffiNetworkInterfaceIterator {
++	return &ffiNetworkInterfaceIterator{values: values}
++}
++
++func (i *ffiNetworkInterfaceIterator) HasNext() bool {
++	return len(i.values) > 0
++}
++
++func (i *ffiNetworkInterfaceIterator) Next() *libbox.NetworkInterface {
++	if len(i.values) == 0 {
++		return nil
++	}
++	value := i.values[0]
++	i.values = i.values[1:]
++	return value
++}

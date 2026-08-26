@@ -1,0 +1,99 @@
+name: Reusable native build
+
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: sing-box source branch or tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate repository inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+          python3 -c 'compile(open("tests/python/ffi_e2e.py", "rb").read(), "ffi_e2e.py", "exec")'
+          while IFS= read -r patch || [[ -n "$patch" ]]; do
+            [[ -z "$patch" || "$patch" == \#* ]] && continue
+            test -s "patches/$patch"
+          done < patches/series
+          test -s patches/go_musl_cshared.patch
+          git diff --check
+
+  build:
+    needs: validate
+    name: ${{ matrix.go_arch }} native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - go_arch: arm64
+            runner: ubuntu-24.04-arm
+            zig_arch: aarch64
+          - go_arch: amd64
+            runner: ubuntu-24.04
+            zig_arch: x86_64
+    env:
+      SOURCE_REF: ${{ inputs.source_ref }}
+      FFI_TARGETS: ${{ matrix.go_arch }}-glibc ${{ matrix.go_arch }}-musl
+      FFI_SOAK_SECONDS: 20
+      FFI_TEST_TIMEOUT_SECONDS: 600
+      MINIFY_ARTIFACTS: 1
+      USE_UPX: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 1.25.14
+          cache: false
+      - name: Install native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y binutils curl file musl-tools patch xz-utils
+          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-${{ matrix.zig_arch }}-0.13.0.tar.xz" |
+            tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-linux-${{ matrix.zig_arch }}-0.13.0" >> "$GITHUB_PATH"
+      - name: Prepare patched source
+        run: ./scripts/prepare-source.sh --ref "$SOURCE_REF" --dir "$RUNNER_TEMP/sing-box"
+      - name: Build, strip, and run strict ABI tests
+        run: ./scripts/run-source-tests.sh --dir "$RUNNER_TEMP/sing-box"
+      - name: Test Python glibc and Alpine loaders
+        timeout-minutes: 15
+        run: sudo -E ./scripts/test-python-loaders.sh --dir "$RUNNER_TEMP/sing-box"
+      - name: Package architecture artifacts
+        run: >-
+          ./scripts/package-artifacts.sh
+          --dir "$RUNNER_TEMP/sing-box"
+          --arch "${{ matrix.go_arch }}"
+          --output "$RUNNER_TEMP/packages"
+      - name: Upload architecture package
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-${{ matrix.go_arch }}
+          path: ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-${{ matrix.go_arch }}-failure-logs
+          path: ${{ runner.temp }}/sing-box/dist/ffi-test-build/*.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Immutable sing-box source tag or commit
+        required: true
+      release_tag:
+        description: New tag in this repository, for example libbox-v1.13.11-mod.7-r1
+        required: true
+      prerelease:
+        description: Mark the GitHub release as a prerelease
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  native-build:
+    uses: ./.github/workflows/build.yml
+    with:
+      source_ref: ${{ inputs.source_ref }}
+
+  publish:
+    needs: native-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download native packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: libbox-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Verify packages and create release manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          packages=(libbox-*.tar.xz)
+          checksums=(libbox-*.tar.xz.sha256)
+          test "${#packages[@]}" -eq 2
+          test "${#checksums[@]}" -eq 2
+          for checksum in "${checksums[@]}"; do
+            sha256sum -c "$checksum"
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS
+          cat > RELEASE-NOTES.md <<'EOF'
+          Native C FFI shared libraries built from sing-box `${{ inputs.source_ref }}`.
+
+          Matrix:
+          - amd64 glibc 2.34 baseline and musl 1.2.4 baseline
+          - arm64 glibc 2.34 baseline and musl 1.2.4 baseline
+
+          Every package passed the 271-check C ABI suite on its native architecture,
+          plus Python glibc loading and Alpine startup-preload real-egress tests.
+
+          musl late dlopen is unsupported because Go c-shared uses initial-exec TLS;
+          link the library at build time or load it at process startup.
+          EOF
+      - name: Attest release packages
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-artifacts/libbox-*.tar.xz
+      - name: Publish immutable GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(gh release view "$RELEASE_TAG" --json tagName 2>/dev/null || true)"
+          options=(--target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes-file release-artifacts/RELEASE-NOTES.md)
+          if [[ "$PRERELEASE" == true ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" \
+            release-artifacts/libbox-*.tar.xz \
+            release-artifacts/libbox-*.tar.xz.sha256 \
+            release-artifacts/SHA256SUMS \
+            "${options[@]}"

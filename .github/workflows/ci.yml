@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: sing-box source branch or tag
+        required: true
+        default: 1.13.x
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  native-build:
+    uses: ./.github/workflows/build.yml
+    with:
+      source_ref: ${{ inputs.source_ref || '1.13.x' }}

@@ -1,0 +1,92 @@
+Go runtime patch: fix c-shared constructor on musl (golang/go#13492).
+
+musl does not pass (argc, argv, envp) to .init_array constructors, so a
+-buildmode=c-shared library segfaults on the first exported call. This
+substitutes an empty argument vector when argv is NULL or argc is implausible.
+
+Apply to a go1.25.x GOROOT, then rebuild:
+  patch -p1 -d "$GOROOT" < release/go_musl_cshared.patch
+
+Harmless on glibc (guard only triggers on NULL/implausible argv).
+Known limitation: dlopen() of Go c-shared on musl is still unsupported
+(initial-exec TLS, golang/go#54805); link the .so into your executable.
+
+--- a/src/runtime/rt0_linux_arm64.s
++++ b/src/runtime/rt0_linux_arm64.s
+@@ -19,6 +19,19 @@
+ 
+ 	// Initialize g as null in case of using g later e.g. sigaction in cgo_sigaction.go
+ 	MOVD	ZR, g
++
++	// musl does not pass (argc, argv, envp) to .init_array constructors,
++	// leaving garbage in the argument registers. Substitute an empty
++	// argument vector when argv is NULL or argc is implausible, so the
++	// runtime initializes as if the library was loaded without arguments
++	// (golang/go#13492).
++	CBZ	R1, bad_args
++	CMP	$0x100000, R0
++	BLT	argsvalid
++bad_args:
++	MOVD	ZR, R0
++	MOVD	$musl_empty_argv<>(SB), R1
++argsvalid:
+ 	MOVD	R0, _rt0_arm64_linux_lib_argc<>(SB)
+ 	MOVD	R1, _rt0_arm64_linux_lib_argv<>(SB)
+ 
+@@ -61,6 +74,16 @@
+ DATA _rt0_arm64_linux_lib_argv<>(SB)/8, $0
+ GLOBL _rt0_arm64_linux_lib_argv<>(SB),NOPTR, $8
+ 
++// musl_empty_argv provides an empty argument vector (four NULL pointers) used
++// when the c-shared constructor is invoked without arguments on musl. The
++// extra slots let sysargs safely probe argv[1..3] and fall back to
++// /proc/self/auxv.
++DATA musl_empty_argv<>(SB)/8, $0
++DATA musl_empty_argv<>+8(SB)/8, $0
++DATA musl_empty_argv<>+16(SB)/8, $0
++DATA musl_empty_argv<>+24(SB)/8, $0
++GLOBL musl_empty_argv<>(SB),NOPTR, $32
++
+ 
+ TEXT main(SB),NOSPLIT|NOFRAME,$0
+ 	MOVD	$runtime·rt0_go(SB), R2
+--- a/src/runtime/asm_amd64.s
++++ b/src/runtime/asm_amd64.s
+@@ -32,6 +32,20 @@
+ TEXT _rt0_amd64_lib(SB),NOSPLIT|NOFRAME,$0
+ 	// Transition from C ABI to Go ABI.
+ 	PUSH_REGS_HOST_TO_ABI0()
++
++	// musl does not pass (argc, argv, envp) to .init_array constructors,
++	// leaving garbage in the argument registers. Substitute an empty
++	// argument vector when argv is NULL or argc is implausible, so the
++	// runtime initializes as if the library was loaded without arguments
++	// (golang/go#13492).
++	TESTQ	SI, SI
++	JZ	bad_args_amd64
++	CMPQ	DI, $0x100000
++	JB	argsvalid_amd64
++bad_args_amd64:
++	XORQ	DI, DI
++	LEAQ	musl_empty_argv_amd64<>(SB), SI
++argsvalid_amd64:
+ 	MOVQ	DI, _rt0_amd64_lib_argc<>(SB)
+ 	MOVQ	SI, _rt0_amd64_lib_argv<>(SB)
+ 
+@@ -77,6 +91,16 @@
+ DATA _rt0_amd64_lib_argv<>(SB)/8, $0
+ GLOBL _rt0_amd64_lib_argv<>(SB),NOPTR, $8
+ 
++// musl_empty_argv_amd64 provides an empty argument vector (four NULL pointers)
++// used when the c-shared constructor is invoked without arguments on musl. The
++// extra slots let sysargs safely probe argv[1..3] and fall back to
++// /proc/self/auxv.
++DATA musl_empty_argv_amd64<>(SB)/8, $0
++DATA musl_empty_argv_amd64<>+8(SB)/8, $0
++DATA musl_empty_argv_amd64<>+16(SB)/8, $0
++DATA musl_empty_argv_amd64<>+24(SB)/8, $0
++GLOBL musl_empty_argv_amd64<>(SB),NOPTR, $32
++
+ #ifdef GOAMD64_v2
+ DATA bad_cpu_msg<>+0x00(SB)/84, $"This program can only be run on AMD64 processors with v2 microarchitecture support.\n"
+ #endif
