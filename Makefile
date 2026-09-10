@@ -253,6 +253,43 @@ lib_install:
 	go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
 	go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.12
 
+FFI_TAGS ?= $(TAGS)
+FFI_LDFLAGS = $(shell cat release/LDFLAGS)
+FFI_PARAMS = -trimpath -tags "$(FFI_TAGS)" -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$(VERSION)' $(FFI_LDFLAGS) -s -w -buildid="
+FFI_DIST = dist/ffi
+FFI_TARGETS ?= arm64-glibc amd64-glibc arm64-musl amd64-musl
+
+# Builds the c-shared FFI library (experimental/libffi) for arm64/amd64 against
+# glibc 2.34 (RHEL9 baseline) and musl 1.2.4 (Alpine 3.18 baseline), using
+# zig cc as the cross C compiler. Output: dist/ffi/libsingbox-*-{glibc,musl}.so
+# plus dist/ffi/singbox.h. Requires: go, zig (zig cc), and the Go runtime musl
+# c-shared constructor fix (golang/go#13492) applied to GOROOT for musl targets.
+# Note: link the .so into your executable; dlopen() of Go c-shared libraries is
+# not supported on musl (initial-exec TLS, golang/go#54805).
+.PHONY: lib_cgo
+lib_cgo:
+	@mkdir -p $(FFI_DIST)
+	@rm -f $(FFI_DIST)/libsingbox-*.so $(FFI_DIST)/libsingbox-*.h $(FFI_DIST)/libsingbox-*.upx $(FFI_DIST)/singbox.h $(FFI_DIST)/SHA256SUMS
+	@built=0; for spec in \
+		"arm64 glibc aarch64-linux-gnu.2.34" \
+		"amd64 glibc x86_64-linux-gnu.2.34" \
+		"arm64 musl aarch64-linux-musl" \
+		"amd64 musl x86_64-linux-musl"; do \
+		set -- $$spec; \
+		target="$$1-$$2"; \
+		case " $(FFI_TARGETS) " in *" $$target "*) ;; *) continue ;; esac; \
+		echo "==> building libsingbox-$$target.so ($$3)"; \
+		CGO_ENABLED=1 GOOS=linux GOARCH=$$1 GOTOOLCHAIN=local \
+			CC="zig cc -target $$3" CXX="zig c++ -target $$3" \
+			go build -buildmode=c-shared $(FFI_PARAMS) \
+				-o $(FFI_DIST)/libsingbox-$$target.so ./experimental/libffi || exit 1; \
+		if [ $$built -eq 0 ]; then cp $(FFI_DIST)/libsingbox-$$target.h $(FFI_DIST)/singbox.h; fi; \
+		rm -f $(FFI_DIST)/libsingbox-$$target.h; \
+		built=$$((built + 1)); \
+	done; \
+	[ $$built -gt 0 ] || { echo "no valid FFI_TARGETS selected" >&2; exit 1; }
+	@ls -la $(FFI_DIST)
+
 docs:
 	venv/bin/mkdocs serve
 
